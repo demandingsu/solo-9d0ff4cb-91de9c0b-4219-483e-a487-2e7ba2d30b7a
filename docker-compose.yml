@@ -8,6 +8,8 @@ services:
       - necklace-data:/data
     environment:
       NECKLACE_DB: /data/necklace.db
+      # 全库已保存分析正文的总字节上限（含旧库遗留分析）；单份超限只随请求返回
+      NECKLACE_ANALYSIS_MAX_TOTAL_BYTES: "1048576"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
       interval: 10s

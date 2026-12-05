@@ -182,5 +182,38 @@ check("重复编号拒绝 422", status == 422, str(status))
 status, _ = call("GET", "/api/work-orders/99999")
 check("不存在工单 404", status == 404, str(status))
 
+# I. 分析缓存：相符复用、工单变更后重查、状态复原命中旧缓存
+status, body = call(
+    "POST",
+    "/api/work-orders",
+    {
+        "base_colors": ["R", "G", "B", "R", "G", "Y"],
+        "segments": [
+            {"label": "S1", "colors": ["G", "B"]},
+            {"label": "S2", "colors": ["R"]},
+        ],
+    },
+)
+wid2 = body["work_order"]["id"]
+status, a1 = call("GET", f"/api/work-orders/{wid2}/analysis")
+status, a2 = call("GET", f"/api/work-orders/{wid2}/analysis")
+check("重复查建议结果一致", status == 200 and a1 == a2)
+status, detail = call("GET", f"/api/work-orders/{wid2}")
+check("详情 latest_analysis 与建议一致", detail["latest_analysis"] == a1)
+status, _ = call(
+    "POST", f"/api/work-orders/{wid2}/segments/S2/correct", {"colors": ["Y"]}
+)
+status, a3 = call("GET", f"/api/work-orders/{wid2}/analysis")
+s2 = next(s for s in a3["segments"] if s["label"] == "S2")
+check(
+    "工单变更后重查按生效工单",
+    s2["status"] == "recommended" and s2["recommended"]["start"] == 5,
+)
+status, _ = call(
+    "POST", f"/api/work-orders/{wid2}/segments/S2/correct", {"colors": ["R"]}
+)
+status, a4 = call("GET", f"/api/work-orders/{wid2}/analysis")
+check("状态复原后建议与最初一致", a4 == a1)
+
 print(f"\n{'='*40}\n失败数: {check.failed}")
 sys.exit(1 if check.failed else 0)

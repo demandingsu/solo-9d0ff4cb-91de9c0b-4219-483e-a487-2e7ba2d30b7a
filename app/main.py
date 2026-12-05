@@ -30,7 +30,9 @@ app = FastAPI(
         "- 珠段从记号端起录珠色，可调头，须整段吻合、互不重叠；\n"
         "- 仅推荐在所有可行摆法中位置与朝向都一致的珠段；\n"
         "- 未接珠段可更正珠色或移除；更正无解时自动退回并保留原工单与建议；\n"
-        "- 已接珠段按原位置和朝向固定保留。"
+        "- 已接珠段按原位置和朝向固定保留；\n"
+        "- 分析建议按工单状态缓存复用，全库分析正文总字节有上限"
+        "（NECKLACE_ANALYSIS_MAX_TOTAL_BYTES），超限的单份分析只随请求返回。"
     ),
 )
 
@@ -77,7 +79,7 @@ def get_work_order(work_order_id: int) -> dict:
     with db.get_conn() as conn:
         work_order = services.get_work_order(conn, work_order_id)
         segments = services.list_segments(conn, work_order_id)
-        analysis = services.latest_analysis(conn, work_order_id)
+        analysis = services.get_or_compute_analysis(conn, work_order_id)
         return {
             "work_order": work_order,
             "segments": segments,
@@ -87,10 +89,10 @@ def get_work_order(work_order_id: int) -> dict:
 
 @app.get("/api/work-orders/{work_order_id}/analysis", tags=["analysis"])
 def analyze_work_order(work_order_id: int) -> dict:
-    """重新计算并持久化一次分析（推荐、可行摆法、摆不下原因）。"""
+    """查建议：复用与当前工单相符的缓存分析；缓存过期或被淘汰则按生效工单重算。"""
     with db.get_conn() as conn:
         services.get_work_order(conn, work_order_id)
-        return services.compute_analysis(conn, work_order_id)
+        return services.get_or_compute_analysis(conn, work_order_id)
 
 
 @app.post(

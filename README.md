@@ -4,7 +4,9 @@
 管理复串工单：录入从扣头起的原串珠色（最多 80 颗）和最多 8 个珠段（编号 + 从记号端
 起的珠色），自动枚举所有“整段吻合、互不重叠”的可行摆法，**只推荐在所有可行摆法中
 位置和朝向都一致的珠段**，并支持按推荐登记接回、更正/移除未接珠段；更正导致无解时
-自动退回，保留原工单和建议；已接珠段按原位置和朝向固定保留。
+自动退回，保留原工单和建议；已接珠段按原位置和朝向固定保留。分析建议按工单状态
+缓存复用，全库已保存分析正文的总字节数有**可配置上限**，避免反复查摆在 SQLite 里
+无限累积大分析。
 
 ## 一、领域规则
 
@@ -29,12 +31,12 @@
 ```
 app/
 ├── solver.py     # 核心求解：子串匹配、回溯枚举、推荐判定、摆不下诊断
-├── db.py         # SQLite 连接、建表、行映射（work_orders/segments/analyses/corrections）
+├── db.py         # SQLite 连接、建表迁移、分析缓存的总字节上限与淘汰
 ├── schemas.py    # Pydantic 入参校验（80 颗 / 8 段 / 编号唯一 / 非空）
-├── services.py   # 业务编排：分析、登记、更正/移除、无解回退、审计
+├── services.py   # 业务编排：工单指纹、缓存复用/重算、登记、更正/移除、无解回退
 └── main.py       # FastAPI 路由（lifespan 建表）、统一业务错误处理
-tests/            # 23 个 pytest 用例（含 60 组随机暴力等价校验）
-scripts/e2e_demo.py  # 对运行中服务的 28 项 HTTP 端到端检查
+tests/            # 31 个 pytest 用例（含 60 组随机暴力等价校验、8 个缓存/上限用例）
+scripts/e2e_demo.py  # 对运行中服务的 32 项 HTTP 端到端检查
 Dockerfile, docker-compose.yml
 ```
 
@@ -57,11 +59,30 @@ Dockerfile, docker-compose.yml
 - `work_orders`：原串珠色、工单状态（`open`/`completed`）。
 - `segments`：编号、珠色、状态（`pending`/`connected`/`removed`），已接段固化
   `connected_start/end/orientation`；`(work_order_id, label)` 唯一。
-- `analyses`：每次分析的完整 JSON 快照（摆法、推荐、原因码），回退时的“建议”也留痕。
+- `analyses`：分析建议的**有界缓存**（详见下节），不再无限累积。
 - `corrections`：`correct`/`remove`/`rollback` 审计，含新旧珠色与说明。
 
 更正回退在同一连接内先试写、再分析；无解即恢复旧珠色并补记 `rollback`，依赖事务
 回滚保证不残留中间态。
+
+### 分析缓存与总字节上限（`app/db.py` / `app/services.py`）
+
+反复查摆不再在 SQLite 里留下多份大分析，`analyses` 表按缓存管理：
+
+1. **工单指纹**：每份分析落库时带 `fingerprint`——生成时工单状态（原串珠色、工单
+   状态、全部珠段的编号/珠色/状态/已接位置朝向）的 SHA-256。分析结果完全由这些
+   输入决定，任一变化即产生新指纹。
+2. **查建议复用缓存**：`GET /analysis` 与工单详情只复用指纹与当前工单**相符**的
+   缓存；缓存过期（指纹不符）或被淘汰时，按生效工单重算。重算结果单份装得下就
+   保存供下次查询，空间不足时**淘汰最旧的其他分析**腾位置。
+3. **可配置总字节上限**：全库已保存分析正文（`payload`）的字节总数不超过
+   `NECKLACE_ANALYSIS_MAX_TOTAL_BYTES`（默认 1 MiB，Compose 中可改）；按
+   UTF-8 字节计。**旧库里的分析也算在内**：启动迁移时即裁剪到上限内。
+4. **单份超限不落库**：单份分析超过上限时只随请求返回，不写库；珠色更正、接回
+   登记、无解退回与更正记录（`corrections`）都按原规则照常办理，查建议仍按
+   生效工单实时重算。
+5. **旧库迁移**：启动时自动为 `analyses` 补 `fingerprint` 列；旧行该列为
+   `NULL`，视为已过期（不会被复用），但计入总字节、可被新分析淘汰。
 
 ## 三、启动方式
 
@@ -74,6 +95,13 @@ docker compose up --build
 
 SQLite 数据文件位于容器内 `/data/necklace.db`，由命名卷 `necklace-data` 持久化。
 带 healthcheck；改代码后 `docker compose up --build` 重建即可。
+
+配置项（环境变量，Compose 的 `environment` 中已给出默认值）：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `NECKLACE_DB` | `/data/necklace.db` | SQLite 数据文件路径 |
+| `NECKLACE_ANALYSIS_MAX_TOTAL_BYTES` | `1048576` | 全库已保存分析正文的总字节上限；单份超限只随请求返回 |
 
 ### 本地直接运行（无 Docker 时）
 
@@ -91,8 +119,8 @@ NECKLACE_DB=/tmp/necklace.db .venv/bin/uvicorn app.main:app --reload
 | --- | --- | --- |
 | POST | `/api/work-orders` | 录原串与珠段，创建工单并返回首次分析 |
 | GET | `/api/work-orders` | 工单列表 |
-| GET | `/api/work-orders/{id}` | 工单详情 + 珠段 + 最近一次分析 |
-| GET | `/api/work-orders/{id}/analysis` | 重新计算并持久化分析 |
+| GET | `/api/work-orders/{id}` | 工单详情 + 珠段 + 当前建议（复用相符缓存，否则重算） |
+| GET | `/api/work-orders/{id}/analysis` | 查建议：复用与当前工单相符的缓存；过期/被淘汰则按生效工单重算 |
 | POST | `/api/work-orders/{id}/register` | 按当前推荐登记接回（可指定推荐子集） |
 | POST | `/api/work-orders/{id}/segments/{label}/correct` | 更正珠色（无解自动退回）或 `remove=true` 移除 |
 | DELETE | `/api/work-orders/{id}/segments/{label}` | 移除未接珠段 |
@@ -121,11 +149,13 @@ curl -X POST http://localhost:8000/api/work-orders \
 
 ### 自动化测试
 
-- `pytest`：**23 passed**（求解器 13 个 + API 10 个），其中 `test_brute_force_equivalence`
-  用 60 组随机小例与独立暴力枚举（逐位置 × 两朝向笛卡尔积过滤）逐段比对推荐结论，全部一致。
-- `scripts/e2e_demo.py` 对真实 uvicorn 进程的 **28 项 HTTP 检查全部 PASS**，覆盖：
+- `pytest`：**31 passed**（求解器 13 个 + API 10 个 + 缓存/上限 8 个），其中
+  `test_brute_force_equivalence` 用 60 组随机小例与独立暴力枚举（逐位置 × 两朝向
+  笛卡尔积过滤）逐段比对推荐结论，全部一致。
+- `scripts/e2e_demo.py` 对真实 uvicorn 进程的 **32 项 HTTP 检查全部 PASS**，覆盖：
   多解不推荐、强制段推荐、登记、拒绝登记非推荐、已接段保护、无解更正自动退回、
-  有效更正、移除、工单完成、审计留痕、零候选/成对冲突诊断、调头、422/404 校验。
+  有效更正、移除、工单完成、审计留痕、零候选/成对冲突诊断、调头、422/404 校验，
+  以及缓存复用、工单变更后重查、状态复原命中旧缓存。
 
 ### 关键场景实测摘要
 
@@ -138,6 +168,11 @@ curl -X POST http://localhost:8000/api/work-orders \
 | 调头珠段 `["B","G"]` 配原串 `["G","B"]` | 推荐 `start=1, reversed` |
 | 两个等长同色段抢同一位置 | `pair_conflict` 原因码 + “摆不下”说明 |
 | 81 颗原串 / 9 个珠段 / 重复编号 / 空珠色 | 均 HTTP 422 |
+| 重复查建议 / 查详情 | 结果一致，`analyses` 表不新增行（实测完整流程 6 种状态仅 6 行） |
+| 更正后又改回原珠色 | 命中最初缓存，响应与首次分析逐字节一致，不新增行 |
+| 上限 1 字节（单份必超限） | 分析只随请求返回、零落库；登记/更正/无解退回/更正记录照常 |
+| 上限 4000 字节连建 4 工单（单份约 1.4KB） | 仅保留最新 2 份共 2840B；重查已被淘汰的工单会重算并再淘汰最旧 |
+| 旧库（无 `fingerprint` 列、遗留 3×5000B） | 启动补列并裁到上限内（仅留最新 1 份）；旧行不复用，重算按新格式保存 |
 
 ### 性能（80 颗原串、8 珠段上限内）
 
@@ -154,3 +189,8 @@ curl -X POST http://localhost:8000/api/work-orders \
    `summary`/原因码中注明，不会静默给出可能错误的推荐。
 4. 未做用户鉴权与多租户隔离，定位为单实例修理工单工具；SQLite 写入按请求短事务串行，
    满足工单级并发。
+5. 淘汰策略为“最旧先淘汰”（按分析行 id），不区分命中热度；单份超限的分析每次查询
+   都会实时重算（不落库），超大分析场景下建议调大
+   `NECKLACE_ANALYSIS_MAX_TOTAL_BYTES`。
+6. 淘汰与写入在同一请求事务内完成；多请求并发写不同工单时，总字节可能短暂略超上限，
+   下一次写入即会裁回，不影响正确性。

@@ -1,7 +1,8 @@
-"""工单业务逻辑：分析、登记接回、更正/移除与无解回退。"""
+"""工单业务逻辑：分析（有界缓存）、登记接回、更正/移除与无解回退。"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Optional
 
@@ -51,6 +52,29 @@ def get_segment(conn, work_order_id: int, label: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 分析
 # --------------------------------------------------------------------------- #
+def _work_order_fingerprint(
+    work_order: dict[str, Any], segments: list[dict[str, Any]]
+) -> str:
+    """工单当前状态的散列：分析结果完全由这些输入决定，任一变化即视为缓存过期。"""
+    material = {
+        "base_colors": work_order["base_colors"],
+        "status": work_order["status"],
+        "segments": [
+            {
+                "label": s["label"],
+                "colors": s["colors"],
+                "state": s["state"],
+                "connected_start": s["connected_start"],
+                "connected_end": s["connected_end"],
+                "connected_orientation": s["connected_orientation"],
+            }
+            for s in sorted(segments, key=lambda s: s["id"])
+        ],
+    }
+    blob = json.dumps(material, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _blocked_mask(connected: list[dict[str, Any]]) -> int:
     mask = 0
     for seg in connected:
@@ -103,6 +127,7 @@ def result_to_dict(result: AnalysisResult) -> dict[str, Any]:
 
 
 def compute_analysis(conn, work_order_id: int) -> dict[str, Any]:
+    """按生效工单重算分析；单份装得下就保存（可淘汰其他分析腾空间）。"""
     work_order = get_work_order(conn, work_order_id)
     segments = list_segments(conn, work_order_id)
     connected = [s for s in segments if s["state"] == "connected"]
@@ -130,20 +155,29 @@ def compute_analysis(conn, work_order_id: int) -> dict[str, Any]:
     payload["work_order_id"] = work_order_id
     payload["work_order_status"] = work_order["status"]
 
-    conn.execute(
-        "INSERT INTO analyses (work_order_id, payload) VALUES (?, ?)",
-        (work_order_id, json.dumps(payload, ensure_ascii=False)),
+    db.insert_analysis(
+        conn,
+        work_order_id,
+        _work_order_fingerprint(work_order, segments),
+        json.dumps(payload, ensure_ascii=False),
     )
     return payload
 
 
-def latest_analysis(conn, work_order_id: int) -> Optional[dict[str, Any]]:
+def get_or_compute_analysis(conn, work_order_id: int) -> dict[str, Any]:
+    """查建议：复用与当前工单相符的缓存；缓存过期或被淘汰则按生效工单重算。"""
+    work_order = get_work_order(conn, work_order_id)
+    segments = list_segments(conn, work_order_id)
+    fingerprint = _work_order_fingerprint(work_order, segments)
     row = conn.execute(
-        "SELECT payload FROM analyses WHERE work_order_id = ? "
+        "SELECT payload FROM analyses "
+        "WHERE work_order_id = ? AND fingerprint = ? "
         "ORDER BY id DESC LIMIT 1",
-        (work_order_id,),
+        (work_order_id, fingerprint),
     ).fetchone()
-    return json.loads(row["payload"]) if row else None
+    if row is not None:
+        return json.loads(row["payload"])
+    return compute_analysis(conn, work_order_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,7 +210,7 @@ def register_connections(
     conn, work_order_id: int, labels: Optional[list[str]]
 ) -> dict[str, Any]:
     get_work_order(conn, work_order_id)
-    analysis = compute_analysis(conn, work_order_id)
+    analysis = get_or_compute_analysis(conn, work_order_id)
 
     recommended = {
         s["label"]: s["recommended"]
@@ -214,7 +248,7 @@ def register_connections(
         )
 
     _refresh_status(conn, work_order_id)
-    return compute_analysis(conn, work_order_id)
+    return get_or_compute_analysis(conn, work_order_id)
 
 
 def _refresh_status(conn, work_order_id: int) -> None:
@@ -268,7 +302,7 @@ def correct_or_remove(
             ),
         )
         _refresh_status(conn, work_order_id)
-        return compute_analysis(conn, work_order_id)
+        return get_or_compute_analysis(conn, work_order_id)
 
     if new_colors is None:
         raise ServiceError(
@@ -281,10 +315,11 @@ def correct_or_remove(
         "UPDATE segments SET colors = ?, updated_at = datetime('now') WHERE id = ?",
         (db.dump_colors(new_colors), seg["id"]),
     )
-    trial = compute_analysis(conn, work_order_id)
+    trial = get_or_compute_analysis(conn, work_order_id)
 
     if not trial["solvable"]:
-        # 回退珠色；本次分析快照保留作为“建议”，并补记一条 rollback 审计
+        # 回退珠色并补记一条 rollback 审计；查建议仍按原工单
+        # （原状态的分析缓存未被淘汰时直接复用，否则按原工单重算）
         conn.execute(
             "UPDATE segments SET colors = ?, updated_at = datetime('now') WHERE id = ?",
             (db.dump_colors(old_colors), seg["id"]),
@@ -300,7 +335,7 @@ def correct_or_remove(
                 "更正后无可行摆法，已退回并保留原工单与建议",
             ),
         )
-        rolled_back = compute_analysis(conn, work_order_id)
+        rolled_back = get_or_compute_analysis(conn, work_order_id)
         rolled_back["rollback"] = {
             "segment": label,
             "rejected_colors": new_colors,
